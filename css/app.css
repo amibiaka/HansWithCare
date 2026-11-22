@@ -8,7 +8,7 @@
 }
 *{box-sizing:border-box}
 html{font-size:17px;-webkit-text-size-adjust:100%}
-body{margin:0;font-family:var(--font);color:var(--ink);background:var(--bg-2);line-height:1.45;min-height:100vh;padding-bottom:calc(72px + env(safe-area-inset-bottom))}
+body{margin:0;font-family:var(--font);color:var(--ink);background:var(--bg-2);line-height:1.45;min-height:100vh;padding-bottom:calc(150px + env(safe-area-inset-bottom))}
 :lang(am),:lang(ti){font-family:"Noto Sans Ethiopic","Abyssinica SIL","Nyala","Kefa","Ebrima",var(--font)}
 h1,h2,h3{line-height:1.25;margin:.2em 0 .5em}
 h1{font-size:1.45rem}h2{font-size:1.2rem}h3{font-size:1.05rem}
@@ -82,6 +82,12 @@ img{max-width:100%}
 
 /* SOS */
 .sos{position:fixed;right:12px;bottom:calc(78px + env(safe-area-inset-bottom));z-index:30;display:flex;align-items:center;gap:8px;min-height:56px;padding:0 18px 0 12px;border:0;border-radius:999px;background:var(--red);color:#fff;font-weight:800;font-size:1.05rem;box-shadow:0 4px 14px rgba(198,40,40,.4)}
+/* The floating emergency button must never hide the last buttons of a page: the body keeps 150px of
+   free space under the content (bar 72px + button 56px + margin), and a long label is cut, not widened. */
+.sos{max-width:calc(100vw - 24px)}
+/* A native file field is wider than a 360px screen and stretched the whole page (request, prescription, registration). */
+input[type=file]{max-width:100%;min-width:0}
+.sos-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sos-ic{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:50%;background:#fff;color:var(--red);font-size:1.3rem}
 .sos:focus-visible{outline-color:#fff}
 

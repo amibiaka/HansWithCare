@@ -155,7 +155,7 @@ const PATIENT = (() => {
       const fac = p.facility ? DB.get('facilities', p.facility) : null; const v = p.verification.state === 'verified'; const exp = UI.daysUntil(p.licence.expiry);
       UI.render('<div class="card"><div class="row between"><h1 style="margin:0">' + esc(p.name) + '</h1>' + UI.verifBadge(p.verification) + '</div><p><b>' + esc(p.specialty) + '</b> · ' + esc(t('role_' + (p.profession === 'midwife' ? 'nurse' : p.profession))) + '</p><p>' + esc(p.bio) + '</p>' +
         '<table class="tbl"><tr><th>' + esc(t('scope')) + '</th><td>' + p.scope.map(s => esc(t('need_' + s))).join(', ') + '</td></tr><tr><th>' + esc(t('languages')) + '</th><td>' + esc(UI.langNames(p.languages)) + '</td></tr><tr><th>' + esc(t('service_mode')) + '</th><td>' + p.modes.map(m => esc(t(m))).join(', ') + '</td></tr><tr><th>' + esc(t('availability')) + '</th><td>' + esc(t(p.availability)) + '</td></tr><tr><th>' + esc(t('service_area')) + '</th><td>' + esc(p.serviceArea) + '<br><small class="muted">' + esc(GEO.path(p.adminUnit, lang)) + '</small></td></tr>' + (fac ? '<tr><th>Facility</th><td><a href="#/p/facility/' + fac.id + '">' + esc(fac.name) + '</a></td></tr>' : p.facilityName ? '<tr><th>' + esc(t('reg_facility')) + '</th><td>' + esc(p.facilityName) + '</td></tr>' : '') + '<tr><th>' + esc(t('licence')) + '</th><td>' + esc(p.licence.no) + ' · ' + esc(p.licence.issuer) + ' · ' + esc(t('expires')) + ' ' + esc(p.licence.expiry || '-') + (exp !== null && exp < 60 ? ' <span class="badge b-amber">' + esc(t('pro_expiring')) + '</span>' : '') + '</td></tr><tr><th>' + esc(t('last_verified')) + '</th><td>' + esc(UI.fmtDate(p.verification.verifiedAt)) + '</td></tr></table></div>' +
-        (v && p.availability !== 'on_leave' && p.availability !== 'offline_mode' ? '<div class="row"><a class="btn primary" href="#/request?to=' + p.id + '">' + esc(t('request_now')) + '</a><a class="btn ghost" href="#/request?to=' + p.id + '&appt=1">' + esc(t('request_appt')) + '</a><a class="btn ghost" href="#/voice?to=' + p.id + '">🎙 ' + esc(t('t_voice')) + '</a></div>' : '<div class="alert amber">' + esc(v ? t(p.availability) : t('pending_verif')) + '</div>'), { back: true, title: p.name });
+        (v && p.availability !== 'on_leave' && p.availability !== 'offline_mode' && hasAccount('practitioners', p) ? '<div class="row"><a class="btn primary" href="#/request?to=' + p.id + '">' + esc(t('request_now')) + '</a><a class="btn ghost" href="#/request?to=' + p.id + '&appt=1">' + esc(t('request_appt')) + '</a><a class="btn ghost" href="#/voice?to=' + p.id + '">🎙 ' + esc(t('t_voice')) + '</a></div>' : '<div class="alert amber">' + esc(!v ? t('pending_verif') : hasAccount('practitioners', p) ? t(p.availability) : t('unavailable')) + '</div>'), { back: true, title: p.name });
     } else if (kind === 'pharmacy' || kind === 'facility') {
       const f = DB.get('facilities', id); if (!f) return UI.go('#/find');
       const prods = kind === 'pharmacy' ? DB.all('pharmacyProducts').filter(x => x.pharmacy === f.id) : [];
@@ -235,13 +235,26 @@ const PATIENT = (() => {
   // ---------- Voice-first entry ----------
   function voice() { const q = UI.qs(); draft.req = null; UI.go('#/request?voice=1' + (q.to ? '&to=' + q.to : '')); }
 
+  // A verified record that nobody can sign in to must not receive requests: the patient would wait for nothing.
+  // Only seeded records are checked (they have an account when a seeded user is linked to them); records
+  // created by self-registration carry ownerUid, and anything else is assumed to be managed.
+  function hasAccount(col, rec) {
+    if (!rec || rec.ownerUid) return true;
+    if (!(SEED[col] || []).some(x => x.id === rec.id)) return true;
+    return DB.all('users').some(u => u.linked === rec.id);
+  }
+
   // ---------- Prescription flow (PHA-03/04) ----------
   function rx() {
     const q = UI.qs(); const lang = getLang();
     if (!draft.rx || (q.to && draft.rx.to !== q.to)) draft.rx = { step: 0, to: q.to || null, file: null, loc: Object.assign({}, GEO.saved() || {}), fulfil: 'collect', route: q.to ? 'selected' : 'nearest', phone: '', consent: false, notice: false, otp: false, note: '' };
     const d = draft.rx; const to = d.to ? DB.get('facilities', d.to) : null;
     const pt = d.loc.lat != null ? d.loc : (d.loc.adminUnit ? GEO.unit(d.loc.adminUnit) : null);
-    const cands = to ? [to] : DB.all('facilities').filter(f => f.type === 'pharmacy' && f.verification.state === 'verified' && (d.fulfil === 'collect' || f.delivery)).map(f => ({ f, d: pt ? GEO.km(pt, f) : null })).filter(x => x.d === null || x.d < 30).sort((a, b) => (a.d || 9e9) - (b.d || 9e9)).slice(0, 3).map(x => x.f);
+    const pharm = DB.all('facilities').filter(f => f.type === 'pharmacy' && f.verification.state === 'verified' && (d.fulfil === 'collect' || f.delivery) && hasAccount('facilities', f)).map(f => ({ f, d: pt ? GEO.km(pt, f) : null }));
+    let near = pharm.filter(x => x.d === null || x.d < 30);
+    // Nothing within 30 km: offer the nearest pharmacies of the same region (the distance is shown) instead of a dead end.
+    if (!near.length && d.loc.adminUnit) { const reg = (GEO.regionOf(d.loc.adminUnit) || {}).id; near = pharm.filter(x => reg && (GEO.regionOf(x.f.adminUnit) || {}).id === reg); }
+    const cands = to ? [to] : near.sort((a, b) => (a.d || 9e9) - (b.d || 9e9)).slice(0, 3).map(x => x.f);
     let body = '';
     if (d.step === 0) body = '<div class="card"><h2>' + esc(t('rx_upload')) + '</h2><p class="small">' + esc(t('rx_note_valid')) + '</p><input type="file" id="rxFile" accept="image/*,application/pdf" capture="environment"><p class="hint">' + esc(t('attach_hint')) + '</p><div id="rxPrev">' + (d.file ? '<span class="badge b-green">✓ ' + esc(d.file.name) + ' · ' + UI.fmtBytes(d.file.size) + '</span>' : '') + '</div><label class="f">' + esc(t('notes')) + ' (' + esc(t('optional')) + ')<input type="text" id="rxNote" value="' + esc(d.note) + '"></label></div>';
     if (d.step === 1) body = '<div class="card"><h2>' + esc(t('rx_where')) + '</h2><div class="row"><button class="btn ghost" id="rGps">📍 ' + esc(t('location_gps')) + '</button><button class="btn ghost" id="rArea">🗺 ' + esc(t('location_manual')) + '</button></div><p class="small" style="margin-top:8px">' + esc(d.loc.adminUnit ? GEO.path(d.loc.adminUnit, lang) : t('any_area')) + (d.loc.lat != null ? ' · GPS ✓' : '') + '</p><h3>' + esc(t('rx_fulfil')) + '</h3><div class="choices"><button class="choice" data-ful="collect" aria-pressed="' + (d.fulfil === 'collect') + '">' + esc(t('collect')) + '</button><button class="choice" data-ful="deliver" aria-pressed="' + (d.fulfil === 'deliver') + '">' + esc(t('deliver')) + '</button></div><h3>' + esc(t('rx_pharmacies')) + '</h3>' + (cands.length ? cands.map(f => '<div class="item"><div class="body"><div class="row between"><span class="title">' + esc(f.name) + '</span>' + UI.verifBadge(f.verification) + '</div><div class="meta">' + esc(GEO.path(f.adminUnit, lang)) + (pt && GEO.km(pt, f) != null ? ' · ' + GEO.km(pt, f).toFixed(1) + ' ' + esc(t('km_away')) : '') + ' · ' + esc(f.hours) + '</div></div></div>').join('') : '<p class="err">' + esc(t('no_results')) + '</p>') + '</div>';

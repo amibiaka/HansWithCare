@@ -7,6 +7,14 @@ const REG = (() => {
   const R = { step: 0, role: '', d: {}, doc: null };
   const NEEDS = ['general','maternal','child','chronic','mental','srh','medication'];
   const MODES = ['phone_audio','secure_chat','by_appointment','home_visit','video'];
+  // Many health workers outside the cities have no mailbox. Without an e-mail address the phone number is the
+  // sign-in name: it is turned into a technical address that never receives mail (sign-up confirms at once).
+  function phoneLogin(phone) {
+    let n = String(phone || '').replace(/\D/g, '');
+    if (n.startsWith('00251')) n = n.slice(5); else if (n.startsWith('251') && n.length >= 12) n = n.slice(3);
+    if (n.startsWith('0')) n = n.slice(1);
+    return /^[79]\d{8}$/.test(n) ? 'tel' + n + '@tel.hanswithcare.com' : null;
+  }
 
   function view() {
     const lang = getLang(); const d = R.d;
@@ -32,7 +40,7 @@ const REG = (() => {
         f('phone', t('phone'), 'tel') + '</div>';
     }
     if (R.step === 2) body = '<div class="card"><h2>' + esc(t('reg_doc')) + '</h2><p class="hint">' + esc(t('reg_doc_hint')) + '</p><input type="file" id="rg_doc" accept="image/*,application/pdf" capture="environment"><div id="rgDocInfo" style="margin-top:8px">' + (R.doc ? '<span class="badge b-green">✓ ' + esc(R.doc.name) + ' · ' + UI.fmtBytes(R.doc.size) + '</span>' : '') + '</div></div>';
-    if (R.step === 3) body = '<div class="card"><h2>' + esc(t('reg_account')) + '</h2><label class="f">' + esc(t('reg_email')) + '<input type="email" id="rg_email" autocomplete="username" inputmode="email" value="' + esc(d.email || '') + '"></label><label class="f">' + esc(t('reg_password')) + '<input type="password" id="rg_password" autocomplete="new-password"></label><p class="hint">' + esc(t('reg_password_hint')) + '</p><label class="check"><input type="checkbox" id="rg_consent"' + (d.consent ? ' checked' : '') + '><span>' + esc(t('reg_consent')) + '</span></label></div>';
+    if (R.step === 3) body = '<div class="card"><h2>' + esc(t('reg_account')) + '</h2><label class="f">' + esc(t('reg_email')) + ' <span class="muted">(' + esc(t('optional')) + ')</span><input type="email" id="rg_email" autocomplete="username" inputmode="email" value="' + esc(d.email || '') + '"></label><p class="hint">✉ ' + esc(t('optional')) + ' · ☎ ' + esc(d.phone || t('phone')) + '</p><label class="f">' + esc(t('reg_password')) + '<input type="password" id="rg_password" autocomplete="new-password"></label><p class="hint">' + esc(t('reg_password_hint')) + '</p><label class="check"><input type="checkbox" id="rg_consent"' + (d.consent ? ' checked' : '') + '><span>' + esc(t('reg_consent')) + '</span></label></div>';
     UI.render(head + body + '<div class="row" style="margin-top:10px">' + (R.step > 0 ? '<button class="btn ghost" id="rgPrev">' + esc(t('back')) + '</button>' : '') + (R.step < 3 ? '<button class="btn primary" id="rgNext">' + esc(t('next')) + '</button>' : '<button class="btn primary" id="rgSend">' + esc(t('reg_submit')) + '</button>') + '<a class="btn ghost" href="#/pro/signin">' + esc(t('pro_signin')) + '</a></div><p class="err" id="rgErr"></p>', { back: true, title: t('reg_title') });
     const err = m => { $('#rgErr').textContent = m; };
     $$('[data-role]').forEach(b => b.onclick = () => { R.role = b.getAttribute('data-role'); $$('[data-role]').forEach(x => x.setAttribute('aria-pressed', x === b)); });
@@ -50,8 +58,9 @@ const REG = (() => {
       R.step++; view();
     };
     const send = $('#rgSend'); if (send) send.onclick = async () => {
-      const email = $('#rg_email').value.trim().toLowerCase(), pw = $('#rg_password').value; d.email = email; d.consent = $('#rg_consent').checked;
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return err(t('reg_email') + ': ' + t('required'));
+      let email = $('#rg_email').value.trim().toLowerCase(); const pw = $('#rg_password').value; d.email = email; d.consent = $('#rg_consent').checked;
+      if (!email) { email = phoneLogin(d.phone); if (!email) return err(t('phone') + ': ' + t('required')); }
+      else if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return err(t('reg_email') + ': ' + t('required'));
       if (pw.length < 10 || !/[a-zA-Z]/.test(pw) || !/[0-9]/.test(pw) || /^(.)\1+$/.test(pw) || /^(1234567890|password|qwertyuiop|abcdefghij)/i.test(pw) || pw.toLowerCase().includes(email.split('@')[0].toLowerCase().slice(0, 6))) return err(t('reg_password_hint'));
       if (!d.consent) return err(t('reg_consent').slice(0, 40) + '…: ' + t('required'));
       send.disabled = true; err('');
@@ -74,5 +83,5 @@ const REG = (() => {
     if (R.role === 'pharmacy') return { col: 'facilities', role: 'pharmacist', record: { id: DB.newId('PH'), name: d.name, type: 'pharmacy', adminUnit: d.adminUnit || null, lat, lng, coordsValidated: false, services: ['dispensing','otc'].concat(d.delivery ? ['delivery'] : []), emergencyCapable: false, hours: d.hours || '', phone: d.phone, registryId: '', responsiblePharmacist: d.responsiblePharmacist || '', licence: { no: d.licenceNo, issuer: d.issuer, status: 'pending', expiry: d.expiry || '' }, verification: ver, languages: d.languages || [getLang()], delivery: !!d.delivery, deliveryRadiusKm: d.delivery ? 5 : 0, serviceArea: d.serviceArea || '', createdAt: DB.nowIso() } };
     return { col: 'wellbeing', role: 'wellbeing', record: { id: DB.newId('WB'), name: d.name, service: d.service, gender: d.gender || 'f', languages: d.languages || [getLang()], adminUnit: d.adminUnit || null, lat, lng, serviceArea: d.serviceArea || (unit ? unit.name : ''), availability: 'by_appointment', price: d.price || '', safeguards: 'Identity checked at booking; platform check-in and check-out.', cancelTerms: '', licence: { no: d.licenceNo || '', issuer: '', status: d.licenceNo ? 'pending' : 'n/a', expiry: '' }, verification: ver, photo: '', phone: d.phone, createdAt: DB.nowIso() } };
   }
-  return { view };
+  return { view, phoneLogin };
 })();

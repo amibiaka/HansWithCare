@@ -45,7 +45,9 @@ Passwords are held by Han's With Care and must be rotated before any real use.
 The landing page carries a "Health professionals and partners" card with **Register** and **Sign in**. Registration
 (`#/register`) is a four-step wizard for doctors, nurses/midwives, pharmacies and wellbeing providers: role, details
 (licence number, issuer, expiry, facility, scope of practice, languages, service area), an optional licence document
-(photo or PDF, 2 MB) and the account (email + password). The record is created in state **pending**: listed in search
+(photo or PDF, 2 MB) and the account (email + password). The email is optional: without it the phone number is the
+sign-in name (stored as a technical address `tel<number>@tel.hanswithcare.com` that never receives mail, which relies on
+Supabase "Confirm email" staying off; such accounts recover a lost password through an administrator). The record is created in state **pending**: listed in search
 with a "Verification pending" label, not requestable, shown with a banner on the professional's own dashboard. Two
 different administrators approve it in Admin → Verification (four eyes), where the licence document can be viewed.
 In cloud mode the account is a Supabase Auth user, the record carries `ownerUid`, and `supabase/registration.sql`

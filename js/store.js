@@ -211,6 +211,7 @@ const DB = (() => {
       login({ id: user.id, role: o.role, name: o.name, linked: o.record.id, email: o.email });
       Remote.lastSync = {}; sync();
     } else {
+      if (all('users').some(u => u.email && u.email === o.email)) throw new Error('already registered');
       if (o.doc) { const fid = newId('AT'); await idb.put(fid, o.doc.blob, { kind: 'licence' }); o.record.verification.documentId = fid; }
       put(o.col, o.record);
       const u = { id: newId('U'), role: o.role, name: o.name, linked: o.record.id, email: o.email }; put('users', u); login(u);
