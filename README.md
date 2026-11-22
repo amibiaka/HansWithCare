@@ -54,6 +54,19 @@ In cloud mode the account is a Supabase Auth user, the record carries `ownerUid`
 adds the policies and a trigger so that nobody but staff can change a verification block and any owner edit of
 licence or identity fields sends the record back to pending.
 
+### Urgent requests (v1.6.0)
+
+A health request marked **Urgent** or **Life in danger**, sent without choosing a caregiver, goes at the same time to the
+verified practitioners who have an account and cover that need (up to 8, same region first). Each one sees it at the top of
+the queue and answers in one tap: *I take it, I am on my way*, *I take it, I will call now* or *I cannot take it*. The first
+to accept holds the case (a conditional write in `DB.putIfOpen`, so two caregivers can never both take it); the phone number
+is shown only to that caregiver. The patient sees how many caregivers received and opened the request, then who took it.
+After 15 minutes without acceptance (`urgentWaitMin` in `config.js`) the request is widened to verified caregivers of the
+whole country (up to 20) and the patient is told to call the emergency services. A request sent to one chosen caregiver is
+widened only when the patient taps the button, because their consent covered that caregiver only. Nothing here changes
+verification: only records verified under the four-eyes rule can receive or take these requests. No database change is
+needed (it relies on the existing `recipients` rule). The new strings in `T_URGENT` (js/i18n.js) are drafts to be reviewed.
+
 ## Demo-mode accounts (Menu → Professional and partner sign-in, only when `supabaseUrl` is empty)
 
 | Role | Account | Auth |

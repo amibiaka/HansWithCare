@@ -19,12 +19,19 @@ const CASES = (() => {
     // Demonstration backend acknowledges immediately
     transition(c, 'received', 'system');
     if (c.recipient) DB.notify(c.recipient.id, 'New request ' + c.id, '#/pro/case/' + c.id);
-    (c.recipients || []).forEach(r => DB.notify(r, 'New prescription request ' + c.id, '#/pro/case/' + c.id));
+    (c.recipients || []).forEach(r => DB.notify(r, (c.type === 'prescription' ? 'New prescription request ' : 'URGENT request ') + c.id, '#/pro/case/' + c.id));
     return c;
   }
   function syncQueued() { DB.all('cases').filter(c => c.state === 'queued_offline' && c.device === DB.deviceToken()).forEach(c => submit(c)); }
   window.addEventListener('online', () => { syncQueued(); if (typeof APP !== 'undefined') APP.route(); });
-  return { can, transition, submit, syncQueued };
+  // Urgent requests (v1.6.0): sent to every verified caregiver nearby at once; the first to accept takes it.
+  const WAITING = /^(received|under_review|clarification_requested)$/;
+  function isUrgent(u) { return u === 'urgent' || u === 'critical'; }
+  function openBroadcast(c, me) { return c.type !== 'prescription' && !c.recipient && (c.recipients || []).includes(me) && !(c.declined || {})[me] && WAITING.test(c.state); }
+  function waiting(c) { return isUrgent(c.urgency) && c.type !== 'prescription' && c.type !== 'emergency_record' && !c.response && WAITING.test(c.state); }
+  // Nobody accepted after the waiting time (15 min), or nobody can: time to point to emergency services and widen.
+  function late(c) { const n = (c.recipients || []).length; return Date.now() - new Date(c.createdAt) >= ((window.DEHNA_CONFIG || {}).urgentWaitMin || 15) * 60000 || (!c.recipient && (n === 0 || Object.keys(c.declined || {}).length >= n)); }
+  return { can, transition, submit, syncQueued, isUrgent, openBroadcast, waiting, late };
 })();
 
 const PATIENT = (() => {
@@ -71,6 +78,7 @@ const PATIENT = (() => {
       '<div class="card"><div class="row"><button class="btn primary" id="emGps">📍 ' + esc(t('em_share_loc')) + '</button></div><p class="hint">' + esc(t('gps_prompt_hint')) + '</p><div id="emLoc" class="stack" style="margin-top:8px">' + (loc.adminUnit || loc.lat != null ? locBox(loc) : '') + '</div></div>' +
       '<h2>' + esc(t('em_nearest')) + '</h2>' + (fac.length ? fac.map(x => '<div class="card"><div class="row between"><b>' + esc(x.f.name) + '</b>' + UI.verifBadge(x.f.verification) + '</div><div class="small muted">' + esc(GEO.path(x.f.adminUnit, lang)) + (x.d != null ? ' · ' + x.d.toFixed(1) + ' ' + esc(t('km_away')) : '') + ' · ' + esc(x.f.hours) + '</div><div class="pill-row" style="margin:6px 0">' + x.f.services.map(s => '<span class="badge b-blue">' + esc(s) + '</span>').join('') + '</div><div class="row">' + (x.f.phone ? '<a class="btn call small" href="' + UI.telHref(x.f.phone) + '">📞 ' + esc(t('call')) + '</a>' : '<span class="badge b-amber">' + esc(t('pending_verif')) + ': ' + esc(t('phone')) + '</span>') + '<a class="btn ghost small" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=' + x.f.lat + ',' + x.f.lng + '">🧭 ' + esc(t('directions')) + '</a></div></div>').join('') : '<p class="muted">' + esc(t('no_results')) + '</p>') +
       '<div class="alert amber small">' + esc(t('em_disclaimer')) + '</div>' +
+      '<a class="btn danger block" href="#/request?reset=1&urg=critical" style="margin-bottom:8px">' + esc(t('em_alert_caregivers')) + '</a>' +
       '<a class="btn ghost block" href="#/request?need=emergency_record">' + esc(t('em_record_incident')) + '</a>', { title: t('em_title') });
     UI.bindListen();
     $('#emArea').onclick = () => pickArea(u => { const l = GEO.saved() || {}; l.adminUnit = u; GEO.save(l); emergency(); });
@@ -174,20 +182,20 @@ const PATIENT = (() => {
   // ---------- Request wizard (PAT-04/05, workflow "Find a practitioner", "Voice request") ----------
   function request() {
     const q = UI.qs(); const lang = getLang();
-    if (!draft.req || draft.req.to !== (q.to || null) || q.reset) { draft.req = { step: 0, to: q.to || null, appt: !!q.appt, need: q.need === 'emergency_record' ? 'emergency_record' : '', urgency: '', text: q.summary ? GUIDE.summarize(chat) : '', files: [], share: { location: 'exact', name: true }, loc: Object.assign({}, GEO.saved() || {}), phone: '', name: '', consent: false, notice: false, otp: false, voiceFirst: !!q.voice }; if (q.reset || q.summary) history.replaceState(null, '', location.hash.replace(/[?&](reset|summary)=1/g, '').replace(/#\/request&/, '#/request?')); }
+    if (!draft.req || draft.req.to !== (q.to || null) || q.reset) { draft.req = { step: 0, to: q.to || null, appt: !!q.appt, need: q.need === 'emergency_record' ? 'emergency_record' : '', urgency: q.urg === 'critical' ? 'critical' : '', text: q.summary ? GUIDE.summarize(chat) : '', files: [], share: { location: 'exact', name: true }, loc: Object.assign({}, GEO.saved() || {}), phone: '', name: '', consent: false, notice: false, otp: false, voiceFirst: !!q.voice }; if (q.reset || q.summary) history.replaceState(null, '', location.hash.replace(/[?&](reset|summary)=1/g, '').replace(/#\/request&/, '#/request?')); }
     const d = draft.req; const to = d.to ? DB.get('practitioners', d.to) : null;
     const steps = ['need','describe','location','contact','review'];
     const head = '<h1>' + esc(t('req_title')) + '</h1>' + (to ? '<p class="muted">' + esc(t('case_with')) + ' <b>' + esc(to.name) + '</b> · ' + esc(to.specialty) + '</p>' : '<p class="muted">' + esc(t('responder_auto')) + '</p>') + '<div class="tabs" aria-hidden="true">' + steps.map((s, i) => '<button tabindex="-1" aria-selected="' + (i === d.step) + '">' + (i + 1) + '</button>').join('') + '</div>';
     let body = '';
-    if (d.step === 0) body = '<div class="card"><h2>' + esc(t('req_need')) + '</h2><div class="choices">' + ['general','maternal','child','chronic','mental','srh','medication','other'].map(n => '<button class="choice" data-need="' + n + '" aria-pressed="' + (d.need === n) + '">' + esc(t('need_' + n)) + '</button>').join('') + '</div><h2 style="margin-top:14px">' + esc(t('req_urgency')) + '</h2><div class="choices"><button class="choice" data-urg="routine" aria-pressed="' + (d.urgency === 'routine') + '">' + esc(t('urg_routine')) + '</button><button class="choice" data-urg="soon" aria-pressed="' + (d.urgency === 'soon') + '">' + esc(t('urg_soon')) + '</button><button class="choice" data-urg="urgent" aria-pressed="' + (d.urgency === 'urgent') + '">' + esc(t('urg_urgent')) + '</button></div><div class="alert red small" style="margin-top:12px">' + esc(t('em_redflag_body')) + ' <a href="#/emergency"><b>' + esc(t('t_emergency')) + '</b></a></div></div>';
+    if (d.step === 0) body = '<div class="card"><h2>' + esc(t('req_need')) + '</h2><div class="choices">' + ['general','maternal','child','chronic','mental','srh','medication','other'].map(n => '<button class="choice" data-need="' + n + '" aria-pressed="' + (d.need === n) + '">' + esc(t('need_' + n)) + '</button>').join('') + '</div><h2 style="margin-top:14px">' + esc(t('req_urgency')) + '</h2><div class="choices"><button class="choice" data-urg="routine" aria-pressed="' + (d.urgency === 'routine') + '">' + esc(t('urg_routine')) + '</button><button class="choice" data-urg="soon" aria-pressed="' + (d.urgency === 'soon') + '">' + esc(t('urg_soon')) + '</button><button class="choice" data-urg="urgent" aria-pressed="' + (d.urgency === 'urgent') + '">' + esc(t('urg_urgent')) + '</button><button class="choice" data-urg="critical" aria-pressed="' + (d.urgency === 'critical') + '">' + esc(t('urg_critical')) + '</button></div>' + (d.to ? '' : '<p class="hint" id="urgHint"' + (CASES.isUrgent(d.urgency) ? '' : ' hidden') + '>' + esc(t('urgent_broadcast_hint')) + '</p>') + '<div class="alert red small" style="margin-top:12px">' + esc(t('em_redflag_body')) + ' <a href="#/emergency"><b>' + esc(t('t_emergency')) + '</b></a></div></div>';
     if (d.step === 1) body = '<div class="card"><h2>' + esc(t('req_describe')) + '</h2><textarea id="rText" placeholder="' + esc(t('req_describe')) + '">' + esc(d.text) + '</textarea><div id="rfBox"></div><h3>' + esc(t('req_voice')) + '</h3><p class="hint">' + esc(t('voice_privacy')) + '</p><div id="recBox"></div><h3>' + esc(t('req_photo')) + ' / ' + esc(t('req_doc')) + '</h3><input type="file" id="rFile" accept="image/*,application/pdf" capture="environment"><p class="hint">' + esc(t('attach_hint')) + '</p><div id="fileList">' + fileList(d) + '</div></div>';
     if (d.step === 2) body = '<div class="card"><h2>' + esc(t('location_title')) + '</h2><div class="row"><button class="btn ghost" id="rGps">📍 ' + esc(t('location_gps')) + '</button><button class="btn ghost" id="rArea">🗺 ' + esc(t('location_manual')) + '</button></div><p id="rLoc" class="small" style="margin-top:8px">' + esc(d.loc.adminUnit ? GEO.path(d.loc.adminUnit, lang) : t('any_area')) + (d.loc.lat != null ? ' · GPS ✓' : '') + '</p><label class="f">' + esc(t('landmark')) + '<input type="text" id="rLand" value="' + esc(d.loc.landmark || '') + '"></label><h3>' + esc(t('share_choice')) + '</h3><div class="choices"><button class="choice" data-share="exact" aria-pressed="' + (d.share.location === 'exact') + '">' + esc(t('share_location_exact')) + '</button><button class="choice" data-share="area" aria-pressed="' + (d.share.location === 'area') + '">' + esc(t('share_location_area')) + '</button></div></div>';
     if (d.step === 3) body = '<div class="card"><h2>' + esc(t('req_contact')) + '</h2><label class="f">' + esc(t('phone')) + ' <span class="muted">(' + esc(t('required')) + ')</span><input type="tel" id="rPhone" inputmode="tel" placeholder="09.. / +251" value="' + esc(d.phone) + '"></label><p class="hint">' + esc(t('phone_hint')) + '</p><label class="f">' + esc(t('name_optional')) + '<input type="text" id="rName" value="' + esc(d.name) + '"></label><h3>' + esc(t('consent_title')) + '</h3><p class="small">' + esc(t('consent_body')) + '</p><label class="check"><input type="checkbox" id="rConsent"' + (d.consent ? ' checked' : '') + '><span>' + esc(t('consent_share')) + '</span></label><label class="check"><input type="checkbox" id="rNotice"' + (d.notice ? ' checked' : '') + '><span>' + esc(t('consent_agree')) + ' <a href="#/privacy" target="_blank">' + esc(t('menu_privacy')) + '</a></span></label></div>';
-    if (d.step === 4) body = '<div class="card"><h2>' + esc(t('review_title')) + '</h2><table class="tbl"><tr><th>' + esc(t('req_need')) + '</th><td>' + esc(t('need_' + (d.need || 'other'))) + ' · ' + esc(t('urg_' + (d.urgency || 'routine'))) + '</td></tr><tr><th>' + esc(t('req_describe')) + '</th><td>' + esc(d.text || '-') + '</td></tr><tr><th>' + esc(t('case_attachments')) + '</th><td>' + (d.files.length ? d.files.map(f => esc(f.kind) + ' (' + UI.fmtBytes(f.size) + ')').join(', ') : '-') + '</td></tr><tr><th>' + esc(t('location_title')) + '</th><td>' + esc(d.loc.adminUnit ? GEO.path(d.loc.adminUnit, lang) : '-') + (d.share.location === 'exact' && d.loc.lat != null ? ' · GPS' : '') + (d.loc.landmark ? ' · ' + esc(d.loc.landmark) : '') + '</td></tr><tr><th>' + esc(t('phone')) + '</th><td>' + esc(d.phone) + (d.otp ? ' ✓' : '') + '</td></tr><tr><th>' + esc(t('case_with')) + '</th><td>' + esc(to ? to.name : t('responder_auto')) + '</td></tr><tr><th>' + esc(t('case_lang')) + '</th><td>' + esc(lang.toUpperCase()) + '</td></tr></table>' + (!navigator.onLine ? '<div class="alert amber"><b>' + esc(t('offline')) + '.</b> ' + esc(t('queued_hint')) + '</div>' : '') + '</div>';
+    if (d.step === 4) body = '<div class="card"><h2>' + esc(t('review_title')) + '</h2><table class="tbl"><tr><th>' + esc(t('req_need')) + '</th><td>' + esc(t('need_' + (d.need || 'other'))) + ' · ' + esc(t('urg_' + (d.urgency || 'routine'))) + '</td></tr><tr><th>' + esc(t('req_describe')) + '</th><td>' + esc(d.text || '-') + '</td></tr><tr><th>' + esc(t('case_attachments')) + '</th><td>' + (d.files.length ? d.files.map(f => esc(f.kind) + ' (' + UI.fmtBytes(f.size) + ')').join(', ') : '-') + '</td></tr><tr><th>' + esc(t('location_title')) + '</th><td>' + esc(d.loc.adminUnit ? GEO.path(d.loc.adminUnit, lang) : '-') + (d.share.location === 'exact' && d.loc.lat != null ? ' · GPS' : '') + (d.loc.landmark ? ' · ' + esc(d.loc.landmark) : '') + '</td></tr><tr><th>' + esc(t('phone')) + '</th><td>' + esc(d.phone) + (d.otp ? ' ✓' : '') + '</td></tr><tr><th>' + esc(t('case_with')) + '</th><td>' + esc(to ? to.name : broadcastList(d).length ? t('urgent_caregivers', { n: broadcastList(d).length }) : t('responder_auto')) + '</td></tr><tr><th>' + esc(t('case_lang')) + '</th><td>' + esc(lang.toUpperCase()) + '</td></tr></table>' + (!navigator.onLine ? '<div class="alert amber"><b>' + esc(t('offline')) + '.</b> ' + esc(t('queued_hint')) + '</div>' : '') + '</div>';
     UI.render(head + body + '<div class="row" style="margin-top:10px">' + (d.step > 0 ? '<button class="btn ghost" id="rPrev">' + esc(t('back')) + '</button>' : '') + (d.step < 4 ? '<button class="btn primary" id="rNext">' + esc(t('next')) + '</button>' : '<button class="btn primary" id="rSend">' + esc(t('submit_request')) + '</button>') + '</div><p class="err" id="rErr"></p>', { back: true, title: t('req_title') });
     const err = m => { $('#rErr').textContent = m; };
     $$('[data-need]').forEach(b => b.onclick = () => { d.need = b.getAttribute('data-need'); $$('[data-need]').forEach(x => x.setAttribute('aria-pressed', x === b)); });
-    $$('[data-urg]').forEach(b => b.onclick = () => { d.urgency = b.getAttribute('data-urg'); $$('[data-urg]').forEach(x => x.setAttribute('aria-pressed', x === b)); });
+    $$('[data-urg]').forEach(b => b.onclick = () => { d.urgency = b.getAttribute('data-urg'); $$('[data-urg]').forEach(x => x.setAttribute('aria-pressed', x === b)); const h = $('#urgHint'); if (h) h.hidden = !CASES.isUrgent(d.urgency); });
     $$('[data-share]').forEach(b => b.onclick = () => { d.share.location = b.getAttribute('data-share'); $$('[data-share]').forEach(x => x.setAttribute('aria-pressed', x === b)); });
     if (d.step === 1) {
       const ta = $('#rText'); ta.oninput = () => { d.text = ta.value; const rf = GUIDE.redFlag(d.text); $('#rfBox').innerHTML = rf ? '<div class="alert red"><b>' + esc(t('red_flag')) + ': ' + esc(rf.label) + '.</b> ' + esc(t('guide_redflag')) + ' <a class="btn danger small" href="#/emergency">' + esc(t('t_emergency')) + '</a></div>' : ''; };
@@ -214,18 +222,54 @@ const PATIENT = (() => {
   async function submitRequest(d, to) {
     const id = DB.newId('RQ'); const atts = [];
     for (const f of d.files) { const fid = DB.newId('AT'); try { await DB.files.put(fid, f.blob, { case: id, kind: f.kind, type: f.type, path: id + '/' + fid }); atts.push({ id: fid, kind: f.kind, name: f.name || f.kind, size: f.size, type: f.type, secs: f.secs || null, path: id + '/' + fid }); } catch (e) { console.warn('file store failed', e); } }
-    const consent = DB.put('consents', { id: DB.newId('CS'), subject: DB.deviceToken(), phoneHash: DB.hash(d.phone), purpose: 'health-request', recipient: to ? to.id : 'auto', lang: getLang(), version: I18N_VERSION, at: DB.nowIso(), withdrawnAt: null });
-    let recipient = to ? { kind: 'practitioner', id: to.id, name: to.name } : autoMatch(d);
+    const list = to ? [] : broadcastList(d);
+    const consent = DB.put('consents', { id: DB.newId('CS'), subject: DB.deviceToken(), phoneHash: DB.hash(d.phone), purpose: 'health-request', recipient: to ? to.id : list.length ? 'broadcast' : 'auto', lang: getLang(), version: I18N_VERSION, at: DB.nowIso(), withdrawnAt: null });
+    let recipient = to ? { kind: 'practitioner', id: to.id, name: to.name } : list.length ? null : autoMatch(d);
     const c = { id, kind: 'request', type: d.voiceFirst ? 'voice' : d.need === 'emergency_record' ? 'emergency_record' : 'health', idem: DB.newId('IDM'), device: DB.deviceToken(), phone: d.phone, name: d.share.name ? d.name : '', lang: getLang(), need: d.need, urgency: d.urgency, appt: d.appt, text: d.text, attachments: atts, location: { adminUnit: d.loc.adminUnit || null, lat: d.share.location === 'exact' ? d.loc.lat : null, lng: d.share.location === 'exact' ? d.loc.lng : null, landmark: d.loc.landmark || '', granularity: d.share.location }, recipient, consent: consent.id, redFlag: GUIDE.redFlag(d.text) ? true : false, channel: APP.channel(), state: 'draft', timeline: [{ state: 'draft', at: DB.nowIso(), by: 'patient' }], messages: [], referrals: [], createdAt: DB.nowIso() };
+    if (list.length) { c.recipients = list; c.broadcast = { at: c.createdAt, n: list.length }; }
     DB.put('cases', c); DB.audit('case:create', id);
     CASES.submit(c);
     draft.req = null;
     UI.go('#/case/' + id);
   }
+  // Verified caregivers who can answer in the app, able to take this need: same region first (8 nearest), whole country when widened (20).
+  function nearby(need, loc, wide) {
+    loc = loc || {}; const pt = loc.lat != null ? loc : (loc.adminUnit ? GEO.unit(loc.adminUnit) : null);
+    let c = DB.all('practitioners').filter(p => p.verification.state === 'verified' && hasAccount('practitioners', p) && p.availability !== 'on_leave' && p.availability !== 'offline_mode' && (!need || need === 'other' || p.scope.includes(need)));
+    if (!wide && loc.adminUnit) { const r = GEO.regionOf(loc.adminUnit); const inR = c.filter(p => r && GEO.isWithin(p.adminUnit, r.id)); if (inR.length) c = inR; }
+    c.sort((a, b) => (a.availability === 'available_now' ? 0 : 1) - (b.availability === 'available_now' ? 0 : 1) || ((pt ? GEO.km(pt, a) : 0) - (pt ? GEO.km(pt, b) : 0)));
+    return c.slice(0, wide ? 20 : 8).map(p => p.id);
+  }
+  function broadcastList(d) { return CASES.isUrgent(d.urgency) && d.need !== 'emergency_record' ? nearby(d.need, d.loc) : []; }
+  // What the patient sees while an urgent request waits: who got it, who saw it, who took it, and the emergency fallback.
+  function urgentBox(c, mine) {
+    if (c.response && !/cancelled|closed|expired/.test(c.state)) return '<div class="alert green"><b>' + esc(t('urgent_taken_by', { name: c.response.by })) + '</b> · ' + esc(t(c.response.status === 'calling' ? 'urgent_calling' : 'urgent_on_way')) + '</div>';
+    if (!CASES.waiting(c)) return '';
+    const n = (c.recipients || []).length, no = Object.keys(c.declined || {}).length; let out = '';
+    if (n && !c.recipient) out += '<div class="alert blue"><b>' + esc(t('urgent_sent_to', { n })) + '</b><p class="small">' + esc(t('urgent_seen', { n: Object.keys(c.seen || {}).length })) + (no ? ' · ' + esc(t('urgent_cant', { n: no })) : '') + (c.escalatedAt ? ' · ' + esc(t('urgent_widened')) : '') + '</p></div>';
+    if (CASES.late(c)) out += '<div class="alert red"><b>' + esc(t('urgent_no_answer')) + '</b><div class="row" style="margin-top:8px"><a class="btn danger small" href="#/emergency">' + esc(t('t_emergency')) + '</a>' + (mine && c.recipient && !c.escalatedAt ? '<button class="btn small" id="uWiden">' + esc(t('urgent_widen_btn')) + '</button>' : '') + '</div></div>';
+    return out;
+  }
+  // Patient device only. An urgent request nobody accepted goes to more verified caregivers. Automatic when it was already
+  // sent to several; on the patient's tap when they had chosen one caregiver (their consent covered that one only).
+  const widenTried = {}; let urgTimer = null;
+  async function widen(id, manual) {
+    try {
+      const c = await DB.fresh('cases', id); if (!c || !CASES.waiting(c) || c.escalatedAt || (c.recipient && !manual)) return false;
+      const first = c.recipient ? [c.recipient.id] : (c.recipients || []); const more = nearby(c.need, c.location, true).filter(x => !first.includes(x));
+      const direct = !!c.recipient; if (direct) { c.firstChoice = c.recipient; c.recipient = null; DB.put('consents', { id: DB.newId('CS'), subject: c.device, phoneHash: DB.hash(c.phone), purpose: 'health-request', recipient: 'broadcast', lang: getLang(), version: I18N_VERSION, at: DB.nowIso(), withdrawnAt: null }); }
+      c.recipients = first.concat(more); c.escalatedAt = DB.nowIso(); c.broadcast = c.broadcast || { at: c.escalatedAt, n: c.recipients.length };
+      c.timeline.push({ state: c.state, at: c.escalatedAt, by: 'system', note: t('urgent_widened') });
+      if (direct) DB.put('cases', c); else if (!(await DB.putIfOpen(c))) return false;
+      DB.audit('urgent:widen', id, { result: String(more.length) }); more.forEach(r => DB.notify(r, 'URGENT request ' + id, '#/pro/case/' + id));
+      return true;
+    } catch (e) { return false; }
+  }
   function autoMatch(d) {
     // Nearest available verified practitioner whose scope covers the need and who speaks the user's language (fallback: any)
     const pt = d.loc.lat != null ? d.loc : (d.loc.adminUnit ? GEO.unit(d.loc.adminUnit) : null); const lang = getLang();
     let c = DB.all('practitioners').filter(p => p.verification.state === 'verified' && p.availability !== 'on_leave' && p.availability !== 'offline_mode' && (d.need === 'other' || d.need === 'emergency_record' || p.scope.includes(d.need)));
+    const acc = c.filter(p => hasAccount('practitioners', p)); if (acc.length) c = acc;
     const byLang = c.filter(p => p.languages.includes(lang)); if (byLang.length) c = byLang;
     if (d.loc.adminUnit) { const r = GEO.regionOf(d.loc.adminUnit); const inR = c.filter(p => r && GEO.isWithin(p.adminUnit, r.id)); if (inR.length) c = inR; }
     c.sort((a, b) => (a.availability === 'available_now' ? 0 : 1) - (b.availability === 'available_now' ? 0 : 1) || ((pt ? GEO.km(pt, a) : 0) - (pt ? GEO.km(pt, b) : 0)));
@@ -327,10 +371,10 @@ const PATIENT = (() => {
   async function caseView(id) {
     const c = DB.get('cases', id); if (!c) return UI.go('#/cases');
     const mine = c.device === DB.deviceToken(); const lang = getLang();
-    const rec = c.recipient ? c.recipient.name : (c.recipients || []).map(r => (DB.get('facilities', r) || {}).name).join(', ');
+    const rec = c.recipient ? c.recipient.name : c.type === 'prescription' ? (c.recipients || []).map(r => (DB.get('facilities', r) || {}).name).join(', ') : (c.recipients || []).length ? t('urgent_caregivers', { n: c.recipients.length }) : '';
     UI.render('<div class="card' + (c.state === 'queued_offline' ? ' unsent' : '') + '"><div class="row between"><h1 style="margin:0">' + esc(c.id) + '</h1>' + UI.stateBadge(c.state) + '</div><p class="muted">' + esc(t(c.type === 'prescription' ? 'rx_title' : 'need_' + (c.need || 'other'))) + ' · ' + esc(UI.fmtDate(c.createdAt, true)) + ' · ' + esc(t('case_with')) + ' ' + esc(rec || t('responder_auto')) + '</p>' +
       (c.state === 'queued_offline' ? '<div class="alert amber"><b>' + esc(t('not_sent')) + '.</b> ' + esc(t('queued_hint')) + '<div class="row" style="margin-top:8px"><button class="btn primary" id="sendNow">' + esc(t('send_now')) + '</button></div></div>' : c.state === 'received' || c.state === 'submitted' ? '<div class="alert green">' + esc(t('sent_ok')) + ' ' + esc(t('sent_ref')) + ': <b>' + esc(c.id) + '</b></div>' : '') +
-      (c.redFlag ? '<div class="alert red small"><b>' + esc(t('red_flag')) + '</b> · <a href="#/emergency">' + esc(t('t_emergency')) + '</a></div>' : '') +
+      (c.redFlag ? '<div class="alert red small"><b>' + esc(t('red_flag')) + '</b> · <a href="#/emergency">' + esc(t('t_emergency')) + '</a></div>' : '') + urgentBox(c, mine) +
       (c.referral && mine && c.referral.consent === null ? '<div class="alert blue"><b>' + esc(t('st_referred')) + ' → ' + esc(c.referral.toName) + '</b><p class="small">' + esc(c.referral.reason || '') + '</p><p class="small">' + esc(t('pro_transfer_consent')) + '</p><div class="row"><button class="btn success small" id="refYes">' + esc(t('yes')) + ', ' + esc(t('consent_share')).split(' ').slice(0, 3).join(' ') + '</button><button class="btn ghost small" id="refNo">' + esc(t('no')) + '</button></div></div>' : '') +
       '<h3>' + esc(t('case_timeline')) + '</h3>' + timeline(c) +
       (c.type === 'prescription' && Object.keys(c.responses || {}).length ? '<h3>' + esc(t('rx_pharmacies')) + '</h3>' + Object.keys(c.responses).map(ph => { const r = c.responses[ph]; const f = DB.get('facilities', ph) || {}; return '<div class="item"><div class="body"><div class="row between"><span class="title">' + esc(f.name) + '</span><span class="badge ' + (r.status === 'full' ? 'b-green' : r.status === 'unavailable' ? 'b-red' : 'b-amber') + '">' + esc(t('rx_' + (r.status === 'unavailable' ? 'unavail' : r.status))) + '</span></div><div class="meta">' + esc(r.note || '') + (r.prepTime ? ' · ' + esc(t('prep_time')) + ': ' + esc(r.prepTime) : '') + '</div>' + (!c.chosenPharmacy && (r.status === 'full' || r.status === 'partial') && mine ? '<button class="btn small primary" data-choose="' + ph + '">' + esc(t('rx_choose_pharmacy')) + '</button>' : c.chosenPharmacy === ph ? '<span class="badge b-green">✓</span>' : '') + '</div></div>'; }).join('') : '') +
@@ -339,6 +383,12 @@ const PATIENT = (() => {
       (c.attachments && c.attachments.length ? '<h3>' + esc(t('case_attachments')) + '</h3><div id="atts">' + c.attachments.map(a => '<div class="small" id="att-' + a.id + '">' + esc(a.kind) + ' · ' + UI.fmtBytes(a.size) + '</div>').join('') + '</div>' : '') +
       '</div>' + (mine ? '<div class="row">' + (!/cancelled|closed|expired|completed/.test(c.state) ? '<button class="btn ghost" id="cCancel">' + esc(t('case_cancel')) + '</button>' : '') + '<a class="btn ghost" href="#/complaint?case=' + c.id + '">' + esc(t('case_complaint')) + '</a></div>' : ''), { back: true, title: c.id });
     for (const a of (c.attachments || [])) { try { const f = await DB.files.get(a.id, a.path); const el = $('#att-' + a.id); if (f && el) { const url = URL.createObjectURL(f.blob); el.innerHTML += f.blob.type.startsWith('audio') ? '<audio controls src="' + url + '"></audio>' : f.blob.type === 'application/pdf' ? '<a href="' + url + '" target="_blank">PDF</a>' : '<img src="' + url + '" alt="" style="max-height:220px;border-radius:8px">'; } } catch (e) {} }
+    clearTimeout(urgTimer);
+    if (mine && CASES.waiting(c)) {
+      urgTimer = setTimeout(() => { if (location.hash.split('?')[0] === '#/case/' + id) caseView(id); }, 30000);
+      if (!c.recipient && (c.recipients || []).length && !c.escalatedAt && CASES.late(c) && !widenTried[id]) { widenTried[id] = true; widen(id).then(() => { if (location.hash.split('?')[0] === '#/case/' + id) caseView(id); }); }
+    }
+    const uw = $('#uWiden'); if (uw) uw.onclick = () => { uw.disabled = true; widen(id, true).then(() => caseView(id)); };
     const sn = $('#sendNow'); if (sn) sn.onclick = () => { if (!navigator.onLine) return UI.toast(t('offline')); CASES.submit(c); caseView(id); };
     const cs = $('#cSend'); if (cs) cs.onclick = () => { const v = $('#cReply').value.trim(); if (!v) return; c.messages.push({ from: 'patient', text: v, at: DB.nowIso() }); DB.put('cases', c); if (c.recipient) DB.notify(c.recipient.id, 'Patient message on ' + c.id, '#/pro/case/' + c.id); caseView(id); };
     const cc = $('#cCancel'); if (cc) cc.onclick = () => UI.confirm(t('case_cancel') + '?', () => { CASES.transition(c, 'cancelled', 'patient'); caseView(id); });

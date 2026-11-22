@@ -180,6 +180,24 @@ const DB = (() => {
     if (i >= 0) arr[i] = obj; else arr.push(obj);
     Local.save(c, arr); Remote.queue('upsert', c, obj); emit('change'); return obj;
   }
+  // Fresh copy of one row from the cloud, taken just before writing to a case several people can touch.
+  async function fresh(c, id) {
+    if (Remote.enabled && navigator.onLine && !Remote.outbox().some(x => x.c === c && x.id === id)) {
+      try { const rows = await Remote.get(Remote.table(c), 'select=id,doc,updated_at&id=eq.' + encodeURIComponent(id)); if (rows[0]) { const d = rows[0].doc; d.updatedAt = rows[0].updated_at; const arr = all(c); const i = arr.findIndex(x => x.id === id); if (i >= 0) arr[i] = d; else arr.push(d); Local.save(c, arr); } } catch (e) {}
+    }
+    return get(c, id);
+  }
+  // Write a case only while no caregiver holds it (doc.recipient empty). In the cloud the test and the write are a single
+  // conditional PATCH, so two caregivers can never both take the same urgent request. Resolves false when already taken.
+  async function putIfOpen(obj) {
+    if (!Remote.enabled) { put('cases', obj); return true; }
+    obj.updatedAt = nowIso();
+    const r = await fetch(Remote.url + '/rest/v1/' + Remote.table('cases') + '?id=eq.' + encodeURIComponent(obj.id) + '&doc->>recipient=is.null', { method: 'PATCH', headers: await Remote.headers({ Prefer: 'return=representation' }), body: JSON.stringify({ doc: obj, updated_at: obj.updatedAt }) });
+    if (!r.ok) throw new Error('cases ' + r.status);
+    let j = []; try { j = await r.json(); } catch (e) {}
+    if (!j.length) { await fresh('cases', obj.id); return false; }
+    const arr = all('cases'); const i = arr.findIndex(x => x.id === obj.id); if (i >= 0) arr[i] = obj; else arr.push(obj); Local.save('cases', arr); emit('change'); return true;
+  }
   function remove(c, id) { cache[c] = all(c).filter(x => x.id !== id); Local.save(c, cache[c]); Remote.queue('delete', c, id); emit('change'); }
   function setObj(c, obj) { cache[c] = obj; Local.save(c, obj); if (Remote.enabled && (c === 'flags' || c === 'fees')) Remote.queue('upsert', 'settings', { id: c, doc: obj, __settings: true }); emit('change'); }
   function newId(prefix) { return (prefix || 'ID') + '-' + Date.now().toString(36).toUpperCase().slice(-6) + Math.random().toString(36).slice(2, 5).toUpperCase(); }
@@ -230,5 +248,5 @@ const DB = (() => {
   function parseCSV(text) { const rows = []; let row = [], cell = '', q = false; for (let i = 0; i < text.length; i++) { const ch = text[i]; if (q) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; } else if (ch === '"') q = true; else if (ch === ',') { row.push(cell); cell = ''; } else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; } else cell += ch; } if (cell || row.length) { row.push(cell); rows.push(row); } if (!rows.length) return []; const head = rows[0]; return rows.slice(1).filter(r => r.some(x => x !== '')).map(r => { const o = {}; head.forEach((h, i) => o[h] = r[i] !== undefined ? r[i] : ''); return o; }); }
   function reset() { Local.clear(); idb.clear(); try { sessionStorage.removeItem('hwc.session'); localStorage.removeItem('hwc.outbox'); localStorage.removeItem('hwc.lastSync'); } catch (e) {} location.reload(); }
 
-  return { init, sync, all, get, put, remove, setObj, newId, nowIso, audit, login, loginRemote, passwordRecover, register, logout, session: getSession, flag, setFlag, deviceToken, notify, exportJSON, toCSV, parseCSV, reset, files: idb, on: fn => listeners.push(fn), clone, hash, remote: Remote };
+  return { init, sync, all, get, put, fresh, putIfOpen, remove, setObj, newId, nowIso, audit, login, loginRemote, passwordRecover, register, logout, session: getSession, flag, setFlag, deviceToken, notify, exportJSON, toCSV, parseCSV, reset, files: idb, on: fn => listeners.push(fn), clone, hash, remote: Remote };
 })();
